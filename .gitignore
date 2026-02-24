@@ -1,0 +1,42 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# VS Code / IDE
+.vscode/
+.idea/
+
+# Environment variables
+.env
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Logs
+logs/
+*.log
+
+# Model checkpoints / weights
+checkpoints/
+models/
+*.pt
+*.pth
+*.ckpt
+*.h5
+*.onnx
+
+# Datasets
+data/
+datasets/
+
+# Output folders
+outputs/
+runs/
+
