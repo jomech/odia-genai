@@ -8,44 +8,53 @@ from transformers import (
 )
 from peft import LoraConfig, get_peft_model
 
-# 1. Load the Dataset
-# The dataset is loaded directly from the Hugging Face hub.
+# ==========================================
+# 1. Dataset Preparation
+# ==========================================
+print("Loading and shuffling dataset...")
 dataset = load_dataset("shantipriya/odia-ocr-merged", split="train")
+dataset = dataset.shuffle(seed=42) # Prevents identical data types from clustering
 
-# For testing the script quickly, you might want to select a subset:
-# dataset = dataset.select(range(1000))
-
-# 2. Load Processor and Model
+# ==========================================
+# 2. Model & Processor Initialization
+# ==========================================
+print("Loading model and processor...")
 model_id = "Qwen/Qwen2.5-VL-3B-Instruct"
 processor = AutoProcessor.from_pretrained(model_id)
 
-# Loading the model in bfloat16 to save GPU memory
+# Load model in bfloat16 to prevent fp16 overflow issues during VLM training
 model = Qwen2VLForConditionalGeneration.from_pretrained(
     model_id,
     torch_dtype=torch.bfloat16,
-    device_map="auto"
+    device_map="auto" # Automatically distributes across available cloud GPUs
 )
 
-# 3. Apply LoRA Configuration
-# This targets the attention projections (q_proj, v_proj) for efficient fine-tuning.
+# ==========================================
+# 3. LoRA Configuration
+# ==========================================
+# Expanded target modules for better adaptation to the Odia script
 lora_config = LoraConfig(
     r=32,
     lora_alpha=64,
-    target_modules=["q_proj", "v_proj"],
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj"], 
     lora_dropout=0.05,
     bias="none",
     task_type="CAUSAL_LM"
 )
 model = get_peft_model(model, lora_config)
 
-# 4. Create a Custom Data Collator
-# This converts the raw PIL images and strings into model-ready tensors on the fly
+# ==========================================
+# 4. Custom Data Collator (Masking Logic)
+# ==========================================
+# ==========================================
+# 4. Custom Data Collator (Robust Exact-Token Masking)
+# ==========================================
 def collate_fn(examples):
     texts = []
     images = []
     
+    # 1. Format inputs using the processor's chat template
     for example in examples:
-        # Format the prompt into the standard Qwen-VL chat structure
         messages = [
             {
                 "role": "user",
@@ -60,12 +69,11 @@ def collate_fn(examples):
             }
         ]
         
-        # Apply the chat template defined in the processor
         text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
         texts.append(text)
         images.append(example["image"])
         
-    # Process the batch into PyTorch tensors
+    # 2. Process everything into tensors
     batch = processor(
         text=texts,
         images=images,
@@ -73,31 +81,73 @@ def collate_fn(examples):
         padding=True
     )
     
-    # In Causal LM training, the labels are the same as input_ids
-    batch["labels"] = batch["input_ids"].clone()
+    labels = batch["input_ids"].clone()
     
-    # Optional: Mask the user prompt in the labels so loss is only calculated on the Odia response
-    # For a minimalistic setup, Qwen's internal loss function often handles standard padding automatically.
-    
+    # 3. Apply Robust Masking
+    for i, example in enumerate(examples):
+        # Mask standard text padding tokens
+        labels[i, labels[i] == processor.tokenizer.pad_token_id] = -100
+        
+        # Mask dynamic image padding tokens (Qwen-VL specific)
+        image_token_id = processor.tokenizer.convert_tokens_to_ids("<|image_pad|>")
+        if image_token_id is not None:
+            labels[i, labels[i] == image_token_id] = -100
+            
+        # --- THE BULLETPROOF MASKING LOGIC ---
+        # Tokenize the ground-truth Odia text entirely on its own
+        target_tokens = processor.tokenizer(example["text"], add_special_tokens=False)["input_ids"]
+        target_len = len(target_tokens)
+        
+        labels_list = labels[i].tolist()
+        match_idx = -1
+        
+        # Search backwards through the tensor to find the exact sequence of target tokens.
+        # We search backwards because the target text is always at the end of the sequence.
+        for j in range(len(labels_list) - target_len, -1, -1):
+            if labels_list[j : j + target_len] == target_tokens:
+                match_idx = j
+                break
+                
+        if match_idx != -1:
+            # Mask EVERYTHING before the exact moment the Odia text begins
+            labels[i, :match_idx] = -100
+        else:
+            # Fallback: If for some reason the BPE tokenizer merged a template boundary 
+            # with the Odia text (highly unlikely across different scripts), mask the whole 
+            # row to prevent the model from learning garbage.
+            labels[i, :] = -100
+            
+    batch["labels"] = labels
     return batch
 
-# 5. Define Training Arguments
-# These hyperparameters are configured for a balanced run with a cosine learning rate scheduler.
+# ==========================================
+# 5. High-Compute Training Arguments
+# ==========================================
 training_args = TrainingArguments(
     output_dir="./qwen-odia-ocr-finetuned",
-    learning_rate=1e-4,
-    per_device_train_batch_size=1,
-    gradient_accumulation_steps=4,
-    max_steps=500,
-    warmup_steps=50,
+    learning_rate=5e-5,          
+    
+    # Scaled up for cloud compute (Adjust per_device_train_batch_size based on VRAM, e.g., 8 for A100)
+    per_device_train_batch_size=8, 
+    gradient_accumulation_steps=2, # Effective batch size = 16
+    
+    num_train_epochs=3,          # Full passes over the 58.7k dataset
+    warmup_ratio=0.05,           # 5% of total steps used for warmup
     lr_scheduler_type="cosine",
-    save_steps=50,
-    logging_steps=10,
-    fp16=True, # Use mixed precision for faster training
-    remove_unused_columns=False # Crucial for Vision-Language models so the 'image' column isn't dropped
+    
+    gradient_checkpointing=True, # Keeps VRAM usage highly efficient
+    save_strategy="epoch",       # Save checkpoints after every full pass
+    logging_steps=50,
+    
+    bf16=True,                   # Hardware-accelerated mixed precision for Ampere/Hopper GPUs
+    fp16=False,                  
+    remove_unused_columns=False, # Mandatory for VLMs to keep the image data
+    dataloader_num_workers=4     # Maximize CPU usage for image loading in the cloud
 )
 
-# 6. Initialize Trainer and Start Training
+# ==========================================
+# 6. Initialize and Train
+# ==========================================
 trainer = Trainer(
     model=model,
     args=training_args,
@@ -105,11 +155,16 @@ trainer = Trainer(
     data_collator=collate_fn
 )
 
-# Disable caching during training to save memory
 model.config.use_cache = False 
+model.enable_input_require_grads() # Required for gradient checkpointing with LoRA
 
-print("Starting training...")
+print("Starting high-compute OCR fine-tuning...")
 trainer.train()
 
-# 7. Save the final LoRA weights
+# ==========================================
+# 7. Save Final Artifacts
+# ==========================================
+print("Saving final model adapters and processor...")
 trainer.model.save_pretrained("./qwen-odia-ocr-finetuned/final_lora")
+processor.save_pretrained("./qwen-odia-ocr-finetuned/final_lora")
+print("Training complete!")
